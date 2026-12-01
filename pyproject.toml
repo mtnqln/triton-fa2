@@ -1,0 +1,25 @@
+[project]
+name = "flash-attention"
+version = "0.1.0"
+description = "Benchmarking Attention kernels"
+readme = "README.md"
+authors = [
+    { name = "Martin Quilichini", email = "martin.quilichini2@gmail.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "matplotlib>=3.11.2",
+    "pytest>=9.2.0",
+    "torch>=2.14.1",
+    "triton>=3.8.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+
+[[tool.ty.overrides]]
+include = ["src"]
+
+[tool.ty.overrides.rules]
+unknown-argument = "ignore"
+invalid-argument-type = "ignore"
