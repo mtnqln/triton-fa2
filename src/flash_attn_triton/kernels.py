@@ -30,12 +30,14 @@ def _attn_fwd_inner(
     # part of the block must be masked and part of the block not
     elif STAGE == 2:
         lo, hi = block_index_q * BLOCK_SIZE_Q, (block_index_q + 1) * BLOCK_SIZE_Q
-        lo = tl.multiple_of(lo, BLOCK_SIZE_Q)
+        lo = tl.multiple_of(lo, BLOCK_SIZE_Q) # for compiler optimisations purposes
 
     # non-causal attention
     else:
         lo, hi = 0, SEQ_LEN
 
+    V_block_ptr = tl.advance(V_block_ptr,(lo,0))
+    K_block_ptr = tl.advance(K_block_ptr,(0,lo))
 
      # loop over k, v and update accumulator
     for start_kv in range(lo, hi, BLOCK_SIZE_KV):
@@ -137,13 +139,10 @@ def _attn_fwd_kernel(
     index_batch = index_batch_head // NUM_HEADS
     index_head = index_batch_head % NUM_HEADS
 
-    Q[index_batch,index_head,]
-
     qvk_offset = (
-        index_head * NUM_HEADS
-        + index_batch * BATCH_SIZE
+        index_batch.to(tl.int64) * stride_Q_batch
+        + index_head.to(tl.int64) * stride_Q_head
     )
-
 
     Q_block_ptr = tl.make_block_ptr(
         base=Q + qvk_offset,
@@ -166,10 +165,7 @@ def _attn_fwd_kernel(
     K_block_ptr = tl.make_block_ptr(
         base=K + qvk_offset,
         shape=(HEAD_DIM, SEQ_LEN),
-        strides=(
-            stride_K_dim,
-            stride_K_seq,
-        ),
+        strides=(stride_K_dim,stride_K_seq),
         offsets=(0, 0),
         block_shape=(HEAD_DIM, BLOCK_SIZE_KV),
         order=(0, 1),
@@ -192,7 +188,7 @@ def _attn_fwd_kernel(
     offs_kv = tl.arange(0,BLOCK_SIZE_KV)
 
     # m_i : the local maximum for the softmax
-    m_i = tl.zeros([BLOCK_SIZE_Q],dtype=tl.float32,fill_value=-float("inf"))
+    m_i = tl.full([BLOCK_SIZE_Q],dtype=tl.float32,value=-float("inf"))
 
     # l_i : the running sum (scaling factor)
     l_i = tl.zeros([BLOCK_SIZE_Q],dtype=tl.float32) + 1.0 # 1.0 for the numerical stability
@@ -522,8 +518,7 @@ class TritonAttention(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, Q, K, V, causal, softmax_scale):
-        HEAD_DIM_Q, HEAD_DIM_K = Q.shape[-1], K.shape[-1]
-        HEAD_DIM_V = V.shape[-1]
+        HEAD_DIM_Q, HEAD_DIM_K, HEAD_DIM_V = Q.shape[-1], K.shape[-1], V.shape[-1]
 
         BATCH_SIZE, NUM_HEADS, SEQ_LEN, _HEAD_DIM = Q.shape
 
@@ -531,7 +526,7 @@ class TritonAttention(torch.autograd.Function):
 
         stage = 3 if causal else 1
 
-        O = torch.empty(Q)
+        O = torch.empty_like(Q)
         # stage = 3 if causal else 1
         grid = lambda args: (
             triton.cdiv(SEQ_LEN,args["BLOCK_SIZE_Q"]), # Group of queries we are going to work with
@@ -577,7 +572,7 @@ class TritonAttention(torch.autograd.Function):
         ctx.causal = causal
         ctx.HEAD_DIM = HEAD_DIM_K
 
-        return 0
+        return O
 
     @staticmethod
     def backward(ctx,*grad):

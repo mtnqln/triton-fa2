@@ -71,3 +71,4 @@ def bench_backward(N, provider, causal):
 
 
 bench_forward.run(print_data=True, save_path="results")
+bench_backward.run(print_data=True, save_path="results")

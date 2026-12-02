@@ -6,7 +6,7 @@ readme = "README.md"
 authors = [
     { name = "Martin Quilichini", email = "martin.quilichini2@gmail.com" }
 ]
-requires-python = ">=3.13"
+requires-python = ">=3.12"
 dependencies = [
     "matplotlib>=3.11.2",
     "pytest>=9.2.0",

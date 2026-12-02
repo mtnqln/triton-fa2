@@ -44,10 +44,12 @@ def check_op(BATCH_SIZE, NUM_HEADS, SEQ_LEN, HEAD_DIM, causal, dtype=torch.float
     # compare
     rtol = 0.0
     atol = 1e-2
-    assert torch.allclose(ref_O, tri_out, atol=atol, rtol=rtol)
-    assert torch.allclose(ref_dK, tri_dK, atol=atol, rtol=rtol)
-    assert torch.allclose(ref_dV, tri_dV, atol=atol, rtol=rtol)
-    assert torch.allclose(ref_dQ, tri_dQ, atol=atol, rtol=rtol)
+    print(f"Ref_O={ref_O}")
+    print(f"tri_out={tri_out}")
+    torch.testing.assert_close(ref_O, tri_out, atol=atol, rtol=rtol)
+    torch.testing.assert_close(ref_dK, tri_dK, atol=atol, rtol=rtol)
+    torch.testing.assert_close(ref_dV, tri_dV, atol=atol, rtol=rtol)
+    torch.testing.assert_close(ref_dQ, tri_dQ, atol=atol, rtol=rtol)
 
 @pytest.mark.parametrize("causal", [True, False])
 @pytest.mark.parametrize("SEQ_LEN", [128, 512, 1024])
