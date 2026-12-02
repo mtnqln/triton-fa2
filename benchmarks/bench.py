@@ -13,7 +13,8 @@ compiled_naive = torch.compile(naive_attention)
 @triton.testing.perf_report(
     triton.testing.Benchmark(
         x_names=["N"],
-        x_vals=[512, 1024, 2048, 4096],
+        # x_vals=[512, 1024, 2048, 4096],
+        x_vals=[512, 1024, 2048],
         line_arg="provider",
         line_vals=["triton", "sdpa", "naive", "compiled"],
         line_names=["Triton", "SDPA", "Naive", "Naive + compile"],
@@ -24,6 +25,8 @@ compiled_naive = torch.compile(naive_attention)
 )
 @torch.no_grad()
 def bench_forward(N, provider, causal):
+    torch.cuda.empty_cache()
+
     q, k, v = (torch.randn(B, H, N, D, device="cuda", dtype=torch.float16) for _ in range(3))
     scale = D ** -0.5
 
@@ -43,7 +46,8 @@ def bench_forward(N, provider, causal):
 @triton.testing.perf_report(
     triton.testing.Benchmark(
         x_names=["N"],
-        x_vals=[512, 1024, 2048, 4096],
+        # x_vals=[512, 1024, 2048, 4096],
+        x_vals=[512, 1024, 2048],
         line_arg="provider",
         line_vals=["triton", "sdpa", "naive", "compiled"],
         line_names=["Triton", "SDPA", "Naive", "Naive + compile"],
@@ -52,8 +56,9 @@ def bench_forward(N, provider, causal):
         args={"causal": True},
     )
 )
-@torch.no_grad()
 def bench_backward(N, provider, causal):
+    torch.cuda.empty_cache()
+
     q, k, v = (torch.randn(B, H, N, D, device="cuda", dtype=torch.float16).requires_grad_() for _ in range(3))
     scale = D ** -0.5
 
