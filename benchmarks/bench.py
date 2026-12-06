@@ -11,21 +11,27 @@ compiled_naive = torch.compile(naive_attention)
 
 ### Forward ###
 @triton.testing.perf_report(
-    triton.testing.Benchmark(
-        x_names=["N"],
-        # x_vals=[512, 1024, 2048, 4096],
-        x_vals=[512, 1024, 2048],
-        line_arg="provider",
-        line_vals=["triton", "sdpa", "naive", "compiled"],
-        line_names=["Triton", "SDPA", "Naive", "Naive + compile"],
-        ylabel="TFLOP/s",
-        plot_name="attention-forward-causal",
-        args={"causal": True},
-    )
+    [
+        triton.testing.Benchmark(
+            x_names=["N"],
+            x_vals=[512, 1024, 2048, 4096],
+            line_arg="provider",
+            line_vals=["triton", "sdpa", "naive", "compiled"],
+            line_names=["Triton", "SDPA", "Naive", "Naive + compile"],
+            ylabel="TFLOP/s",
+            plot_name=f"attention-forward-causal={causal}",
+            args={"causal": causal},
+        )
+        for causal in [True,False]
+    ]
 )
 @torch.no_grad()
 def bench_forward(N, provider, causal):
     torch.cuda.empty_cache()
+
+    # torch.OutOfMemoryError when running naive with N=4096
+    if N==4096 and provider=="naive":
+        return torch.nan
 
     q, k, v = (torch.randn(B, H, N, D, device="cuda", dtype=torch.float16) for _ in range(3))
     scale = D ** -0.5
@@ -44,20 +50,26 @@ def bench_forward(N, provider, causal):
 
 ### Backward ###
 @triton.testing.perf_report(
-    triton.testing.Benchmark(
-        x_names=["N"],
-        # x_vals=[512, 1024, 2048, 4096],
-        x_vals=[512, 1024, 2048],
-        line_arg="provider",
-        line_vals=["triton", "sdpa", "naive", "compiled"],
-        line_names=["Triton", "SDPA", "Naive", "Naive + compile"],
-        ylabel="TFLOP/s",
-        plot_name="attention-backward-causal",
-        args={"causal": True},
-    )
+    [
+        triton.testing.Benchmark(
+            x_names=["N"],
+            x_vals=[512, 1024, 2048, 4096],
+            line_arg="provider",
+            line_vals=["triton", "sdpa", "naive", "compiled"],
+            line_names=["Triton", "SDPA", "Naive", "Naive + compile"],
+            ylabel="TFLOP/s",
+            plot_name=f"attention-backward-causal={causal}",
+            args={"causal": causal},
+        )
+    for causal in [True,False]
+    ]
 )
 def bench_backward(N, provider, causal):
     torch.cuda.empty_cache()
+
+    # torch.OutOfMemoryError when running naive with N=4096
+    if N==4096 and (provider=="naive" or provider=="compiled"):
+        return torch.nan
 
     q, k, v = (torch.randn(B, H, N, D, device="cuda", dtype=torch.float16).requires_grad_() for _ in range(3))
     scale = D ** -0.5

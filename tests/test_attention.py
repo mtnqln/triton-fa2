@@ -52,7 +52,7 @@ def check_op(BATCH_SIZE, NUM_HEADS, SEQ_LEN, HEAD_DIM, causal, dtype=torch.float
     torch.testing.assert_close(ref_dQ, tri_dQ, atol=atol, rtol=rtol)
 
 @pytest.mark.parametrize("causal", [True, False])
-@pytest.mark.parametrize("SEQ_LEN", [128, 512, 1024])
+@pytest.mark.parametrize("SEQ_LEN", [256, 512, 1024])
 @pytest.mark.parametrize("HEAD_DIM", [64, 128])
 def test_attention(SEQ_LEN, HEAD_DIM, causal):
     # Batch, num head, seq len, head dim

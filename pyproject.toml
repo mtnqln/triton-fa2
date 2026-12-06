@@ -10,9 +10,13 @@ requires-python = ">=3.12"
 dependencies = [
     "matplotlib>=3.11.2",
     "pytest>=9.2.0",
-    "torch>=2.14.1",
-    "triton>=3.8.0",
+    "torch==2.15",
+    "triton==3.9.0",
 ]
+
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

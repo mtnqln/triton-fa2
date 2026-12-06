@@ -11,8 +11,8 @@ def _attn_fwd_inner(
     l_i,
     m_i,
     Q_block,
-    K_block_ptr,
-    V_block_ptr,
+    K_tensor_desc,
+    V_tensor_desc,
     block_index_q,
     softmax_scale,
     BLOCK_SIZE_Q: tl.constexpr,
@@ -36,16 +36,15 @@ def _attn_fwd_inner(
     else:
         lo, hi = 0, SEQ_LEN
 
-    V_block_ptr = tl.advance(V_block_ptr,(lo,0))
-    K_block_ptr = tl.advance(K_block_ptr,(0,lo))
-
      # loop over k, v and update accumulator
     for start_kv in range(lo, hi, BLOCK_SIZE_KV):
         # Just let the compiler know that start_n is a multiple of BLOCK_N, so the compiler can do optimizations
         start_kv = tl.multiple_of(start_kv, BLOCK_SIZE_KV)
+        V_block = V_tensor_desc.load((start_kv,0))
+        K_block = K_tensor_desc.load((start_kv,0))
+        K_block = tl.trans(K_block,(1,0))
 
         # -- compute qk ----
-        K_block = tl.load(K_block_ptr)
         QK_block = tl.dot(Q_block, K_block)
 
         if STAGE == 2:
@@ -68,8 +67,6 @@ def _attn_fwd_inner(
         # Apply the correction factor to the previous l_i and add the new l_ij
         l_i = l_i * alpha + l_ij
 
-        V_block = tl.load(V_block_ptr)
-
         P_block = P_block.to(tl.float16)
 
         # This computes the following: O_new = P x V + O_old * alpha
@@ -77,10 +74,6 @@ def _attn_fwd_inner(
         O_block = tl.dot(P_block, V_block, O_block)
 
         m_i = m_ij
-
-        # Move to the next block of K and V
-        V_block_ptr = tl.advance(V_block_ptr, (BLOCK_SIZE_KV, 0))
-        K_block_ptr = tl.advance(K_block_ptr, (0, BLOCK_SIZE_KV))
 
     return O_block, l_i, m_i
 
@@ -144,41 +137,33 @@ def _attn_fwd_kernel(
         + index_head.to(tl.int64) * stride_Q_head
     )
 
-    Q_block_ptr = tl.make_block_ptr(
-        base=Q + qvk_offset,
+    Q_tensor_desc = tl.make_tensor_descriptor(
+        base=Q+qvk_offset,
         shape=(SEQ_LEN, HEAD_DIM),
         strides=(stride_Q_seq, stride_Q_dim),
-        offsets=(block_index_q * BLOCK_SIZE_Q, 0),
-        block_shape=(BLOCK_SIZE_Q, HEAD_DIM),
-        order=(1, 0),
+        block_shape=(BLOCK_SIZE_Q, HEAD_DIM)
     )
 
-    V_block_ptr = tl.make_block_ptr(
+    V_tensor_desc = tl.make_tensor_descriptor(
         base=V + qvk_offset,
         shape=(SEQ_LEN, HEAD_DIM),
         strides=(stride_V_seq, stride_V_dim),
-        offsets=(0, 0),
         block_shape=(BLOCK_SIZE_KV, HEAD_DIM),
-        order=(1, 0),
     )
 
-    K_block_ptr = tl.make_block_ptr(
+    K_tensor_desc = tl.make_tensor_descriptor(
         base=K + qvk_offset,
-        shape=(HEAD_DIM, SEQ_LEN),
-        strides=(stride_K_dim,stride_K_seq),
-        offsets=(0, 0),
-        block_shape=(HEAD_DIM, BLOCK_SIZE_KV),
-        order=(0, 1),
+        shape=(SEQ_LEN, HEAD_DIM),
+        strides=(stride_K_seq,stride_K_dim),
+        block_shape=(BLOCK_SIZE_KV,HEAD_DIM),
     )
 
     # The output has the same shape as the queries
-    O_block_ptr = tl.make_block_ptr(
+    O_tensor_desc = tl.make_tensor_descriptor(
         base=O + qvk_offset,
         shape=(SEQ_LEN, HEAD_DIM),
         strides=(stride_O_seq, stride_O_dim),
-        offsets=(block_index_q * BLOCK_SIZE_Q, 0),
-        block_shape=(BLOCK_SIZE_Q, HEAD_DIM),
-        order=(1, 0),
+        block_shape=(BLOCK_SIZE_Q, HEAD_DIM)
     )
 
     # offset for the block Q_i of the block matrix Q so we manipulate the block Q_i
@@ -197,7 +182,7 @@ def _attn_fwd_kernel(
     O_block = tl.zeros([BLOCK_SIZE_Q,HEAD_DIM],dtype=tl.float32)
 
     # Load the Q_block in the SRAM
-    Q_block = tl.load(Q_block_ptr)
+    Q_block = Q_tensor_desc.load([block_index_q * BLOCK_SIZE_Q, 0])
 
     # STAGE=3 is causal attention
 
@@ -208,8 +193,8 @@ def _attn_fwd_kernel(
             l_i,
             m_i,
             Q_block,
-            K_block_ptr,
-            V_block_ptr,
+            K_tensor_desc,
+            V_tensor_desc,
             block_index_q,
             softmax_scale,
             BLOCK_SIZE_Q,
@@ -227,8 +212,8 @@ def _attn_fwd_kernel(
             l_i,
             m_i,
             Q_block,
-            K_block_ptr,
-            V_block_ptr,
+            K_tensor_desc,
+            V_tensor_desc,
             block_index_q,
             softmax_scale,
             BLOCK_SIZE_Q,
@@ -246,8 +231,7 @@ def _attn_fwd_kernel(
     O_block = O_block / l_i[:, None]
     m_ptrs = M + index_batch_head * SEQ_LEN + offs_q
     tl.store(m_ptrs, m_i)
-    tl.store(O_block_ptr, O_block.to(O.type.element_ty))
-
+    O_tensor_desc.store([block_index_q * BLOCK_SIZE_Q, 0],O_block.to(O.type.element_ty))
 
 
 @triton.jit
@@ -284,6 +268,21 @@ def _attn_bwd_preprocess(
     D_block_ptrs = D + index_batch_head * SEQ_LEN + offs_q
     tl.store(D_block_ptrs, D_block)
 
+@triton.autotune(
+    [
+        triton.Config(
+            {"BLOCK_SIZE_Q": BLOCK_SIZE_Q, "BLOCK_SIZE_KV": BLOCK_SIZE_KV},
+            num_stages=num_stages,
+            num_warps=num_warps,
+        )
+        for BLOCK_SIZE_Q in [32, 64, 128]
+        for BLOCK_SIZE_KV in [32, 64, 128]
+        for num_stages in ([3, 4, 7])
+        for num_warps in [2, 4, 8]
+        if BLOCK_SIZE_KV%BLOCK_SIZE_Q == 0
+    ],
+    key=["SEQ_LEN", "HEAD_DIM", "STAGE"],
+)
 @triton.jit
 def _attn_bwd_dk_dv(
     Q,
@@ -302,8 +301,8 @@ def _attn_bwd_dk_dv(
     stride_dim,
     NUM_HEADS,
     SEQ_LEN,
-    BLOCK_Q: tl.constexpr,
-    BLOCK_KV: tl.constexpr,
+    BLOCK_SIZE_Q: tl.constexpr,
+    BLOCK_SIZE_KV: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     STAGE: tl.constexpr,
 ):
@@ -317,7 +316,6 @@ def _attn_bwd_dk_dv(
     offset_batch_head_seq = (index_batch_head * SEQ_LEN).to(tl.int64)
 
     # Make sure the pointers are in the right place w.r.t batch and head
-    # The reason we don't access the blocks through make_block_ptr is because we need to use the range of offsets to apply the masking
     Q += offset_batch_head
     K += offset_batch_head
     V += offset_batch_head
@@ -334,12 +332,12 @@ def _attn_bwd_dk_dv(
     offs_dim = tl.arange(0, HEAD_DIM )
 
     index_block_kv = tl.program_id(0)
-    start_kv = index_block_kv * BLOCK_KV
+    start_kv = index_block_kv * BLOCK_SIZE_KV
 
-    offs_kv = start_kv + tl.arange(0, BLOCK_KV)
+    offs_kv = start_kv + tl.arange(0, BLOCK_SIZE_KV)
 
-    dV_block = tl.zeros([BLOCK_KV, HEAD_DIM], dtype=tl.float32)
-    dK_block = tl.zeros([BLOCK_KV, HEAD_DIM], dtype=tl.float32)
+    dV_block = tl.zeros([BLOCK_SIZE_KV, HEAD_DIM], dtype=tl.float32)
+    dK_block = tl.zeros([BLOCK_SIZE_KV, HEAD_DIM], dtype=tl.float32)
 
     # load K and V: they stay in SRAM throughout the inner loop.
     K_block = tl.load(
@@ -349,19 +347,25 @@ def _attn_bwd_dk_dv(
         V + offs_kv[:, None] * stride_seq + offs_dim[None, :] * stride_dim
     )  # Shape: (BLOCK_KV1, HEAD_DIM)
 
-    offs_q = tl.arange(0, BLOCK_Q)
+    if STAGE==3:
+        offs_q = start_kv + tl.arange(0, BLOCK_SIZE_Q)
+    else:
+        offs_q = tl.arange(0, BLOCK_SIZE_Q)
 
     qT_ptrs = Q + offs_q[None, :] * stride_seq + offs_dim[:, None] * stride_dim
     dO_ptrs = dO + offs_q[:, None] * stride_seq + offs_dim[None, :] * stride_dim
 
     # Iterates over the sequence dimension of the query
-    curr_q = 0
-    num_steps = SEQ_LEN // BLOCK_Q
+    if STAGE==3:
+        curr_q = start_kv
+    else:
+        curr_q = 0
+    num_steps = (SEQ_LEN-curr_q) // BLOCK_SIZE_Q
     for blk_idx in range(num_steps):
         # Load a block of Q
         qT_block = tl.load(qT_ptrs)
         # Load the logsumexp values for the queries in the current block
-        offs_q = curr_q + tl.arange(0, BLOCK_Q)
+        offs_q = curr_q + tl.arange(0, BLOCK_SIZE_Q)
         m = tl.load(M + offs_q)
 
         # This gives us (QK^T)^T = (K^T)^T(Q^T) = K(Q^T) = P^T
@@ -369,7 +373,7 @@ def _attn_bwd_dk_dv(
         # We apply the softmax by using the logsumexp trick
         P_T_block = tl.math.exp(QK_T_block - m[None, :])
 
-        if STAGE == 3:
+        if STAGE == 3 and start_kv+BLOCK_SIZE_KV >= curr_q+BLOCK_SIZE_Q :
             # Autoregressive masking.
             # mask is True for all values that DO NOT NEED TO BE MASKED
             mask_block = (
@@ -398,9 +402,9 @@ def _attn_bwd_dk_dv(
             # According to the formula on the paper: dK_new = dK_old +dS^T x Q
         dK_block += softmax_scale * tl.dot(dS_T_block, tl.trans(qT_block))
         # Increment pointers.
-        curr_q += BLOCK_Q
-        qT_ptrs += BLOCK_Q * stride_seq
-        dO_ptrs += BLOCK_Q * stride_seq
+        curr_q += BLOCK_SIZE_Q
+        qT_ptrs += BLOCK_SIZE_Q * stride_seq
+        dO_ptrs += BLOCK_SIZE_Q * stride_seq
 
     # Write back dV.
     dV_block_ptrs = dV + offs_kv[:, None] * stride_seq + offs_dim[None, :] * stride_dim
@@ -410,7 +414,21 @@ def _attn_bwd_dk_dv(
     dK_block_ptrs = dK + offs_kv[:, None] * stride_seq + offs_dim[None, :] * stride_dim
     tl.store(dK_block_ptrs, dK_block)
 
-
+@triton.autotune(
+    [
+        triton.Config(
+            {"BLOCK_SIZE_Q": BLOCK_SIZE_Q, "BLOCK_SIZE_KV": BLOCK_SIZE_KV},
+            num_stages=num_stages,
+            num_warps=num_warps,
+        )
+        for BLOCK_SIZE_Q in [32, 64, 128]
+        for BLOCK_SIZE_KV in [32, 64, 128]
+        for num_stages in ([3, 4, 7])
+        for num_warps in [2, 4, 8]
+        if BLOCK_SIZE_Q % BLOCK_SIZE_KV == 0
+    ],
+    key=["SEQ_LEN", "HEAD_DIM", "STAGE"],
+)
 @triton.jit
 def _attn_bwd_dq(
     Q,
@@ -429,8 +447,8 @@ def _attn_bwd_dq(
     stride_dim,
     NUM_HEADS,
     SEQ_LEN,
-    BLOCK_Q: tl.constexpr,
-    BLOCK_KV: tl.constexpr,
+    BLOCK_SIZE_Q: tl.constexpr,
+    BLOCK_SIZE_KV: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     STAGE: tl.constexpr,
 ):
@@ -444,7 +462,6 @@ def _attn_bwd_dq(
     offset_batch_head_seq = (index_batch_head * SEQ_LEN).to(tl.int64)
 
     # Make sure the pointers are in the right place w.r.t batch and head
-    # The reason we don't access the blocks through make_block_ptr is because we need to use the range of offsets to apply the masking
     Q += offset_batch_head
     K += offset_batch_head
     V += offset_batch_head
@@ -462,11 +479,11 @@ def _attn_bwd_dq(
 
     index_block_q = tl.program_id(0)
 
-    start_q = index_block_q * BLOCK_Q
-    offs_q = start_q + tl.arange(0, BLOCK_Q)
+    start_q = index_block_q * BLOCK_SIZE_Q
+    offs_q = start_q + tl.arange(0, BLOCK_SIZE_Q)
 
     Q_block = tl.load(Q + offs_q[:, None] * stride_seq + offs_dim[None, :] * stride_dim)
-    dQ_block = tl.zeros([BLOCK_Q, HEAD_DIM], dtype=tl.float32)
+    dQ_block = tl.zeros([BLOCK_SIZE_Q, HEAD_DIM], dtype=tl.float32)
     dO_block = tl.load(
         dO + offs_q[:, None] * stride_seq + offs_dim[None, :] * stride_dim
     )
@@ -474,7 +491,7 @@ def _attn_bwd_dq(
     M_block = tl.load(M + offs_q)
     M_block = M_block[:, None]
 
-    offs_kv = tl.arange(0, BLOCK_KV)
+    offs_kv = tl.arange(0, BLOCK_SIZE_KV)
 
     # We access the K and V as transposed blocks
     kT_ptrs = K + offs_kv[None, :] * stride_seq + offs_dim[:, None] * stride_dim
@@ -483,16 +500,19 @@ def _attn_bwd_dq(
     Di = tl.load(D + offs_q)
 
     curr_kv = 0
-    num_steps = SEQ_LEN // BLOCK_KV
+    if STAGE==3:
+        num_steps = (start_q + BLOCK_SIZE_Q)  // BLOCK_SIZE_KV
+    else:
+        num_steps = SEQ_LEN // BLOCK_SIZE_KV
     for blk_idx in range(num_steps):
         K_T_block = tl.load(kT_ptrs)
         V_T_block = tl.load(vT_ptrs)
         QK_block = softmax_scale * tl.dot(Q_block, K_T_block)
         P_block = tl.math.exp(QK_block - M_block)
 
-        if STAGE == 3:
+        if STAGE == 3 and curr_kv >= start_q :
             # Autoregressive masking.
-            offs_kv = curr_kv + tl.arange(0, BLOCK_KV)
+            offs_kv = curr_kv + tl.arange(0, BLOCK_SIZE_KV)
             mask_block = offs_q[:, None] >= offs_kv[None, :]
             P_block = tl.where(mask_block, P_block, 0.0)
 
@@ -504,13 +524,12 @@ def _attn_bwd_dq(
         # NOTE: We need to de-scale dq in the end, because kT was pre-scaled.
         dQ_block += softmax_scale * tl.dot(dS_block, tl.trans(K_T_block))
         # Increment pointers.
-        curr_kv += BLOCK_KV
-        kT_ptrs += BLOCK_KV * stride_seq
-        vT_ptrs += BLOCK_KV * stride_seq
+        curr_kv += BLOCK_SIZE_KV
+        kT_ptrs += BLOCK_SIZE_KV * stride_seq
+        vT_ptrs += BLOCK_SIZE_KV * stride_seq
 
     dQ_block_ptrs = dQ + offs_q[:, None] * stride_seq + offs_dim[None, :] * stride_dim
     tl.store(dQ_block_ptrs, dQ_block)
-
 
 
 class TritonAttention(torch.autograd.Function):
@@ -587,12 +606,12 @@ class TritonAttention(torch.autograd.Function):
         dV = torch.empty_like(V)
 
         BATCH_SIZE, NUM_HEADS, SEQ_LEN = Q.shape[:3]
-        NUM_WARPS, NUM_STAGES = 4, 3
-        BLOCK_SIZE_MICRO, BLOCK_SIZE_MACRO = 32, 128
+        BLOCK_SIZE_MACRO = 128
 
         preprocess_grid = (SEQ_LEN // BLOCK_SIZE_MACRO, BATCH_SIZE * NUM_HEADS)
         D = torch.empty_like(M)  # Shape: (BATCH_SIZE, NUM_HEADS, SEQ_LEN)
 
+        # This preprocess function is compute bound so no tuning is really needed
         # Compute all the elements Di
         _attn_bwd_preprocess[preprocess_grid](
             O=O,
@@ -603,12 +622,13 @@ class TritonAttention(torch.autograd.Function):
             HEAD_DIM=ctx.HEAD_DIM,
         )
 
-        grid = (SEQ_LEN // BLOCK_SIZE_MACRO, 1, BATCH_SIZE * NUM_HEADS)
+        grid_dk_dv = lambda args: (SEQ_LEN // args["BLOCK_SIZE_KV"], 1, BATCH_SIZE * NUM_HEADS)
+        grid_dq = lambda args: (SEQ_LEN // args["BLOCK_SIZE_Q"], 1, BATCH_SIZE * NUM_HEADS)
 
         stage = 3 if ctx.causal else 1
 
         # Fix KV and iterate through all the Q blocks
-        _attn_bwd_dk_dv[grid](
+        _attn_bwd_dk_dv[grid_dk_dv](
             Q=Q,
             K=K,
             V=V,
@@ -625,16 +645,12 @@ class TritonAttention(torch.autograd.Function):
             stride_dim=Q.stride(3),
             NUM_HEADS=NUM_HEADS,
             SEQ_LEN=SEQ_LEN,
-            BLOCK_Q=tl.constexpr(BLOCK_SIZE_MICRO),
-            BLOCK_KV=tl.constexpr(BLOCK_SIZE_MACRO),
             HEAD_DIM=ctx.HEAD_DIM,
             STAGE=tl.constexpr(stage),
-            num_warps=NUM_WARPS,
-            num_stages=NUM_STAGES,
         )
 
         # Fix Q and iterate through all the KV block
-        _attn_bwd_dq[grid](
+        _attn_bwd_dq[grid_dq](
             Q=Q,
             K=K,
             V=V,
@@ -651,12 +667,8 @@ class TritonAttention(torch.autograd.Function):
             stride_dim=Q.stride(3),
             NUM_HEADS=NUM_HEADS,
             SEQ_LEN=SEQ_LEN,
-            BLOCK_Q=tl.constexpr(BLOCK_SIZE_MACRO),
-            BLOCK_KV=tl.constexpr(BLOCK_SIZE_MICRO),
             HEAD_DIM=ctx.HEAD_DIM,
             STAGE=tl.constexpr(stage),
-            num_warps=NUM_WARPS,
-            num_stages=NUM_STAGES,
         )
 
         return dQ, dK, dV, None, None
