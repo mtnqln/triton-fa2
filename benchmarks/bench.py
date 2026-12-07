@@ -83,7 +83,8 @@ def bench_backward(N, provider, causal):
     dO = torch.randn_like(q).to(device="cuda")
     ms = triton.testing.do_bench(lambda: attention[provider]().backward(dO),grad_to_none=[q,k,v])
 
-    flops = 4 * B * H * N**2 * D * (0.5 if causal else 1)
+    # For backward, it first does a forward pass then compute S,dV,dP,dQ,dK so 5x 2dN^2
+    flops = ((4 * B * H * N**2 * D) + (10 * B * H * N**2 * D)) * (0.5 if causal else 1)
     return flops / ms * 1e-9  # TFLOP/s
 
 
